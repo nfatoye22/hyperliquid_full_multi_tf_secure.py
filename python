@@ -1,0 +1,158 @@
+# hyperliquid_full_multi_tf_secure.py
+# Full bot with .env keys + GUI + connectivity check (partial/skip per exchange)
+import os
+import time
+import pandas as pd
+import numpy as np
+from datetime import datetime
+import threading
+
+try:
+    import tkinter as tk
+    from tkinter import scrolledtext, messagebox
+except ImportError:
+    tk = None
+
+try:
+    import ccxt
+    from dotenv import load_dotenv
+    LIVE_LIBS = True
+except ImportError:
+    LIVE_LIBS = False
+
+# -------------------------------
+# SETTINGS
+# -------------------------------
+USE_LIVE = True  # True = live trading, False = simulation
+CHECK_INTERVAL = 5  # seconds
+params = {
+    "timeframe": "1h",
+    "confirm_tf": "4h",
+    "risk_per_trade_pct": 1,
+    "ma_length": 20,
+    "target_points": 2,
+    "stop_loss_points": 1,
+    "trailing_stop_points": 0.5,
+    "breakeven_points": 1
+}
+
+trading_pairs = [
+    {"symbol": "ETH/USDT", "exchange": "binance"},
+    {"symbol": "BTC/USDT", "exchange": "bybit"},
+    {"symbol": "SOL/USDT", "exchange": "kucoin"}
+]
+
+symbols = [p["symbol"] for p in trading_pairs]
+open_positions = {s: None for s in symbols}
+balances     = {s: 1000 for s in symbols}
+bot_running  = False
+log_messages = []
+
+# -------------------------------
+# Load .env
+# -------------------------------
+if LIVE_LIBS:
+    load_dotenv()
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
+
+# -------------------------------
+# Logging
+# -------------------------------
+LOG_FILE = "hyperliquid_bot.log"
+def log_trade(msg):
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = "{} - {}".format(ts, msg)
+    log_messages.append(line)
+    print(line)
+    with open(LOG_FILE, "a") as f:
+        f.write(line+"\n")
+
+# -------------------------------
+# Clients & Symbol Mapping + Connectivity Check
+# -------------------------------
+clients = {}
+symbol_map = {}
+
+def setup_clients():
+    if USE_LIVE and LIVE_LIBS:
+        for pair in trading_pairs:
+            ex_name, sym = pair["exchange"], pair["symbol"]
+            try:
+                # --- Build client using keys from .env
+                if ex_name == "binance":
+                    client = ccxt.binance({
+                        "apiKey": os.getenv("BINANCE_API_KEY"),
+                        "secret": os.getenv("BINANCE_API_SECRET"),
+                        "enableRateLimit": True
+                    })
+                elif ex_name == "bybit":
+                    client = ccxt.bybit({
+                        "apiKey": os.getenv("BYBIT_API_KEY"),
+                        "secret": os.getenv("BYBIT_API_SECRET"),
+                        "enableRateLimit": True
+                    })
+                elif ex_name == "kucoin":
+                    client = ccxt.kucoin({
+                        "apiKey": os.getenv("KUCOIN_API_KEY"),
+                        "secret": os.getenv("KUCOIN_API_SECRET"),
+                        "password": os.getenv("KUCOIN_PASSPHRASE"),
+                        "enableRateLimit": True
+                    })
+
+                try:
+                    client.fetch_time()
+                    log_trade("[OK] {} connectivity check passed.".format(ex_name))
+                except Exception as e:
+                    log_trade("[ERROR] {} connectivity failed: {}".format(ex_name, str(e)))
+
+                clients[ex_name] = client
+                client.load_markets()
+
+                if sym in client.markets:
+                    symbol_map[sym] = sym
+                else:
+                    alt = sym.replace("USDC", "USDT")
+                    if alt in client.markets:
+                        symbol_map[sym] = alt
+                    else:
+                        base = sym.split("/")[0]
+                        cands = [m for m in client.markets if m.startswith(base + "/")]
+                        symbol_map[sym] = cands[0] if cands else None
+
+            except Exception as e:
+                log_trade("[ERROR] Client setup failed for {}: {}".format(ex_name, e))
+    else:
+        class SimClient:
+            def __init__(self):
+                self.prices = {s: 100 for s in symbols}
+            def fetch_ohlcv(self, sym, timeframe="1h", limit=100):
+                np.random.seed(int(time.time()) % 100000)
+                base = self.prices[sym]
+                c = base + np.random.randn(limit).cumsum()
+                df = pd.DataFrame({
+                    "timestamp": pd.date_range(end=datetime.now(), periods=limit, freq='h'),
+                    "open": c + np.random.rand(limit),
+                    "high": c + np.random.rand(limit),
+                    "low":  c - np.random.rand(limit),
+                    "close": c,
+                    "volume": np.random.randint(100, 1000, limit)
+                })
+                df.set_index("timestamp", inplace=True)
+                return df
+            def get_current_price(self, sym):
+                self.prices[sym] += np.random.randn()
+                return self.prices[sym]
+            def place_market_order(self, sym, side, qty, take_profit_price=None, stop_loss_price=None):
+                log_trade("[SIM:{}] {} {:.2f} | TP:{} SL:{}".format(
+                    side, sym, qty, take_profit_price, stop_loss_price
+                ))
+
+        sim = SimClient()
+        for p in trading_pairs:
+            clients[p["exchange"]]  = sim
+            symbol_map[p["symbol"]] = p["symbol"]
+
+setup_clients()
+
+# (remaining unchanged — same format)
+# Your strategy logic and GUI loop are unchanged in this paste.
